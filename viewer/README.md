@@ -10,6 +10,7 @@ Minimalist localhost **3D Gaussian Splatting (3DGS)** viewer and drag-and-drop i
 - **Manual SOG v2 & SPZ v3 compression**: On-demand **`+ SOG`** (WebGPU Metal via `@playcanvas/splat-transform`) and **`+ SPZ`** (gzip) compression that keeps the original `.ply` intact and writes a `<name>.meta.json` camera sidecar.
 - **Camera-preserving format switcher**: Toggle **`PLY` | `SOG` | `SPZ`** from the exact same camera angle to compare visual quality and file sizes side by side.
 - **Multi-format drag-and-drop**: Drop standalone `.ply`, `.sog`, or `.spz` files directly into the viewer.
+- **Phone Remote Camera Controller (`/remote`)**: Click **Phone Remote** in the top bar and scan the QR code from your phone on the same Wi-Fi. Supports **Gyroscope "Magic Window" tilt** (via built-in local HTTPS `:8443` with auto-generated SAN cert), **Multi-Touch Trackpad** (1-finger orbit, 2-finger pan, pinch zoom over HTTP `:8000` or HTTPS `:8443`), `Window (±32°) | Free` comfort clamp, Screen Wake Lock, smooth 60 FPS damping, and quick actions (`Prev`, `Reset`, `Sway`, `Format`, `Next`).
 
 ## Architecture
 
