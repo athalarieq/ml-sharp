@@ -170,6 +170,7 @@ cython_debug/
 node_modules/
 viewer/dist/
 viewer/uploads/
+viewer/.certs/
 output/
 Bahan/
 data/Image Data/
