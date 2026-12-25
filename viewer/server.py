@@ -16,6 +16,9 @@ import mimetypes
 import os
 import queue
 import re
+import secrets
+import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -38,6 +41,7 @@ DIST_DIR = VIEWER_DIR / "dist"
 NODE_MODULES_DIR = VIEWER_DIR / "node_modules"
 SPLAT_TRANSFORM_BIN = NODE_MODULES_DIR / ".bin" / "splat-transform"
 UPLOADS_DIR = VIEWER_DIR / "uploads"
+CERTS_DIR = VIEWER_DIR / ".certs"
 OUTPUT_DIR = PROJECT_DIR / "output"
 SAMPLES_DIR = PROJECT_DIR / "data" / "Image Data"
 CHECKPOINT_PATH = Path.home() / ".cache" / "torch" / "hub" / "checkpoints" / "sharp_2572gikvuh.pt"
@@ -1048,6 +1052,202 @@ ENGINE = SharpEngine()
 
 
 # ---------------------------------------------------------------------------
+# Phone Remote Hub & Local Self-Signed TLS Certificate
+# ---------------------------------------------------------------------------
+
+def detect_lan_ip() -> str:
+    """Best-effort detection of the Mac's primary Wi-Fi/LAN IPv4 address."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    for iface in ("en0", "en1"):
+        try:
+            res = subprocess.run(
+                ["ipconfig", "getifaddr", iface],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            ip = res.stdout.strip()
+            if res.returncode == 0 and ip and not ip.startswith("127."):
+                return ip
+        except Exception:
+            pass
+    return "127.0.0.1"
+
+
+def ensure_self_signed_cert(lan_ip: str) -> tuple[Path, Path] | None:
+    """Create or reuse a local SAN self-signed TLS cert for HTTPS phone sensors."""
+    CERTS_DIR.mkdir(parents=True, exist_ok=True)
+    cert_path = CERTS_DIR / "server.crt"
+    key_path = CERTS_DIR / "server.key"
+    ip_stamp = CERTS_DIR / "ip.txt"
+
+    if (
+        cert_path.is_file()
+        and key_path.is_file()
+        and ip_stamp.is_file()
+        and ip_stamp.read_text(encoding="utf-8").strip() == lan_ip
+    ):
+        return cert_path, key_path
+
+    san = f"DNS:localhost,IP:127.0.0.1,IP:{lan_ip}" if lan_ip != "127.0.0.1" else "DNS:localhost,IP:127.0.0.1"
+    cmd = [
+        "openssl",
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-sha256",
+        "-days",
+        "365",
+        "-subj",
+        "/CN=SHARP Studio Local",
+        "-addext",
+        f"subjectAltName={san}",
+        "-keyout",
+        str(key_path),
+        "-out",
+        str(cert_path),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            LOGGER.warning("Gagal membuat sertifikat TLS lokal: %s", res.stderr.strip())
+            return None
+        ip_stamp.write_text(lan_ip, encoding="utf-8")
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        return cert_path, key_path
+    except Exception as exc:
+        LOGGER.warning("Tidak dapat menjalankan openssl untuk HTTPS remote: %s", exc)
+        return None
+
+
+class RemoteHub:
+    """Low-latency in-memory pub/sub relay between phone controller and Mac viewer."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.session_id: str = secrets.token_hex(4)
+        self.lan_ip: str = "127.0.0.1"
+        self.http_port: int = 8000
+        self.https_port: int = 0
+        self.https_enabled: bool = False
+        self._subscribers: dict[str, list[queue.Queue[dict[str, Any]]]] = {}
+        self._clients: dict[str, dict[str, float]] = {}  # session -> {client_id: last_seen}
+
+    def configure(self, lan_ip: str, http_port: int, https_port: int, https_enabled: bool) -> None:
+        with self._lock:
+            self.lan_ip = lan_ip
+            self.http_port = http_port
+            self.https_port = https_port if https_enabled else 0
+            self.https_enabled = https_enabled
+
+    def _prune_locked(self, session_id: str) -> int:
+        clients = self._clients.get(session_id)
+        if not clients:
+            return 0
+        now = time.time()
+        expired = [cid for cid, ts in clients.items() if now - ts > 25.0]
+        for cid in expired:
+            del clients[cid]
+        return len(clients)
+
+    def info(self) -> dict[str, Any]:
+        with self._lock:
+            connected = self._prune_locked(self.session_id)
+            http_url = f"http://{self.lan_ip}:{self.http_port}/remote?session={self.session_id}"
+            https_url = (
+                f"https://{self.lan_ip}:{self.https_port}/remote?session={self.session_id}"
+                if self.https_enabled and self.https_port > 0
+                else None
+            )
+            return {
+                "session_id": self.session_id,
+                "lan_ip": self.lan_ip,
+                "http_port": self.http_port,
+                "https_port": self.https_port,
+                "https_enabled": self.https_enabled,
+                "http_url": http_url,
+                "https_url": https_url,
+                "connected_phones": connected,
+            }
+
+    def is_valid_session(self, session_id: str) -> bool:
+        return bool(session_id) and session_id == self.session_id
+
+    def subscribe(self, session_id: str) -> tuple[queue.Queue[dict[str, Any]], int]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=32)
+        with self._lock:
+            connected = self._prune_locked(session_id)
+            self._subscribers.setdefault(session_id, []).append(q)
+        return q, connected
+
+    def unsubscribe(self, session_id: str, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            subs = self._subscribers.get(session_id)
+            if subs and q in subs:
+                subs.remove(q)
+
+    def _broadcast(self, session_id: str, payload: dict[str, Any], coalesce_motion: bool = False) -> None:
+        with self._lock:
+            subs = list(self._subscribers.get(session_id, []))
+        for q in subs:
+            if coalesce_motion and q.full():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                pass
+
+    def mark_connected(self, session_id: str, client_id: str) -> int:
+        with self._lock:
+            clients = self._clients.setdefault(session_id, {})
+            clients[client_id] = time.time()
+            connected = self._prune_locked(session_id)
+        self._broadcast(session_id, {"type": "presence", "connected_phones": connected})
+        return connected
+
+    def mark_disconnected(self, session_id: str, client_id: str) -> int:
+        with self._lock:
+            clients = self._clients.get(session_id)
+            if clients and client_id in clients:
+                del clients[client_id]
+            connected = self._prune_locked(session_id)
+        self._broadcast(session_id, {"type": "presence", "connected_phones": connected})
+        return connected
+
+    def push_input(self, session_id: str, client_id: str, payload: dict[str, Any]) -> int:
+        with self._lock:
+            clients = self._clients.setdefault(session_id, {})
+            was_empty = len(clients) == 0
+            clients[client_id] = time.time()
+            connected = self._prune_locked(session_id)
+        if was_empty:
+            self._broadcast(session_id, {"type": "presence", "connected_phones": connected})
+
+        msg_type = str(payload.get("type") or "")
+        is_motion = msg_type == "camera"
+        self._broadcast(session_id, payload, coalesce_motion=is_motion)
+        return connected
+
+
+REMOTE_HUB = RemoteHub()
+
+
+# ---------------------------------------------------------------------------
 # HTTP Handler
 # ---------------------------------------------------------------------------
 
@@ -1192,12 +1392,52 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         finally:
             ENGINE.unsubscribe(job_id, q)
 
+    def _serve_remote_sse(self, session_id: str) -> None:
+        if not REMOTE_HUB.is_valid_session(session_id):
+            self._send_error_json("Sesi remote tidak valid", 404)
+            return
+
+        q, connected = REMOTE_HUB.subscribe(session_id)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def write_event(payload: dict[str, Any]) -> bool:
+            data = json.dumps(payload, ensure_ascii=False)
+            msg = f"data: {data}\n\n".encode("utf-8")
+            try:
+                self.wfile.write(msg)
+                self.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
+
+        try:
+            if not write_event({"type": "presence", "connected_phones": connected}):
+                return
+            while True:
+                try:
+                    item = q.get(timeout=15.0)
+                    if not write_event(item):
+                        break
+                except queue.Empty:
+                    try:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        break
+        finally:
+            REMOTE_HUB.unsubscribe(session_id, q)
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        if path == "/" or path == "/index.html":
+        if path in {"/", "/index.html", "/remote", "/remote/"}:
             index_file = DIST_DIR / "index.html"
             if not index_file.is_file():
                 self._send_error_json(
@@ -1228,6 +1468,15 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/samples":
             self._send_json({"samples": list_samples()})
+            return
+
+        if path == "/api/remote/info":
+            self._send_json(REMOTE_HUB.info())
+            return
+
+        if path.startswith("/api/remote/") and path.endswith("/stream"):
+            session_id = path[len("/api/remote/"):-len("/stream")].strip("/")
+            self._serve_remote_sse(session_id)
             return
 
         if path.startswith("/api/jobs/"):
@@ -1311,6 +1560,39 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path.startswith("/api/remote/"):
+            rest = path[len("/api/remote/"):]
+            parts = [p for p in rest.split("/") if p]
+            if len(parts) == 2:
+                session_id, action = parts
+                if not REMOTE_HUB.is_valid_session(session_id):
+                    self._send_error_json("Sesi remote tidak valid", 404)
+                    return
+                try:
+                    raw = self._read_body(256 * 1024).decode("utf-8") or "{}"
+                    data = json.loads(raw)
+                    client_id = str(data.get("client_id") or "phone-default")[:64]
+
+                    if action == "connect":
+                        connected = REMOTE_HUB.mark_connected(session_id, client_id)
+                        self._send_json({"ok": True, "connected_phones": connected})
+                        return
+                    if action == "disconnect":
+                        connected = REMOTE_HUB.mark_disconnected(session_id, client_id)
+                        self._send_json({"ok": True, "connected_phones": connected})
+                        return
+                    if action == "input":
+                        connected = REMOTE_HUB.push_input(session_id, client_id, data)
+                        self._send_json({"ok": True, "connected_phones": connected})
+                        return
+                except ValueError as exc:
+                    self._send_error_json(str(exc), 400)
+                    return
+                except Exception as exc:
+                    LOGGER.exception("POST %s error", path)
+                    self._send_error_json(str(exc), 500)
+                    return
 
         if path == "/api/predict":
             ctype = (self.headers.get("Content-Type") or "").lower()
@@ -1461,26 +1743,60 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="SHARP Studio Localhost 3DGS Viewer")
-    parser.add_argument("--host", default="127.0.0.1", help="Host interface (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8000, help="Port (default: 8000)")
+    parser.add_argument("--host", default="0.0.0.0", help="Host interface (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=8000, help="HTTP port (default: 8000)")
+    parser.add_argument(
+        "--https-port",
+        type=int,
+        default=8443,
+        help="Optional HTTPS port for phone gyroscope sensors (0 to disable, default: 8443)",
+    )
     args = parser.parse_args()
 
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    server = ThreadingHTTPServer((args.host, args.port), ViewerRequestHandler)
-    LOGGER.info("SHARP Studio berjalan di http://%s:%d", args.host, args.port)
+    lan_ip = detect_lan_ip()
+    http_server = ThreadingHTTPServer((args.host, args.port), ViewerRequestHandler)
+
+    https_server: ThreadingHTTPServer | None = None
+    https_enabled = False
+    if args.https_port and args.https_port > 0:
+        cert_pair = ensure_self_signed_cert(lan_ip)
+        if cert_pair:
+            cert_path, key_path = cert_pair
+            try:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+                https_server = ThreadingHTTPServer((args.host, args.https_port), ViewerRequestHandler)
+                https_server.socket = ctx.wrap_socket(https_server.socket, server_side=True)
+                https_thread = threading.Thread(target=https_server.serve_forever, daemon=True)
+                https_thread.start()
+                https_enabled = True
+            except Exception as exc:
+                LOGGER.warning("Gagal mengaktifkan HTTPS di port %d: %s", args.https_port, exc)
+
+    REMOTE_HUB.configure(lan_ip, args.port, args.https_port, https_enabled)
+    remote_info = REMOTE_HUB.info()
+
+    LOGGER.info("SHARP Studio berjalan di http://127.0.0.1:%d (bind %s)", args.port, args.host)
+    LOGGER.info("Phone Remote (HTTP touch) : %s", remote_info["http_url"])
+    if remote_info["https_url"]:
+        LOGGER.info("Phone Remote (HTTPS gyro) : %s", remote_info["https_url"])
     LOGGER.info("Output dir : %s", OUTPUT_DIR)
     LOGGER.info("Samples dir: %s", SAMPLES_DIR)
     LOGGER.info("Checkpoint : %s (%s)", CHECKPOINT_PATH, "OK" if CHECKPOINT_PATH.is_file() else "belum ada")
     LOGGER.info("SOG CLI    : %s (%s)", SPLAT_TRANSFORM_BIN, "OK" if SPLAT_TRANSFORM_BIN.exists() else "belum ada")
 
     try:
-        server.serve_forever()
+        http_server.serve_forever()
     except KeyboardInterrupt:
         LOGGER.info("Mematikan server...")
     finally:
-        server.server_close()
+        http_server.server_close()
+        if https_server:
+            https_server.shutdown()
+            https_server.server_close()
 
 
 if __name__ == "__main__":
