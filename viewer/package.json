@@ -1,0 +1,28 @@
+{
+  "name": "sharp-studio-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Localhost 3D Gaussian Splatting viewer and drag-and-drop SHARP inference studio (React + TypeScript + Vite)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@playcanvas/splat-transform": "^3.13.1",
+    "@sparkjsdev/spark": "^2.4.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/three": "^0.180.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
