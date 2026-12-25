@@ -4,6 +4,8 @@ import { SparkRenderer, SplatFileType, SplatMesh } from "@sparkjsdev/spark";
 import type {
   BackdropMode,
   FormatKind,
+  RemoteCameraPayload,
+  RemoteClampMode,
   SceneMeta,
   ViewerLoadProgress,
 } from "../types/sharp";
@@ -52,6 +54,18 @@ export class SharpViewerEngine {
   private swayEnabled = false;
   private swayPhase = 0;
   private baseSwayPos = new THREE.Vector3();
+
+  // Remote phone camera damping targets
+  private remoteClampMode: RemoteClampMode = "window";
+  private remoteActive = false;
+  private remoteTargetYaw = 0;
+  private remoteTargetPitch = 0;
+  private remoteTargetDistance = 2.6;
+  private remoteCurrentYaw = 0;
+  private remoteCurrentPitch = 0;
+  private remoteCurrentDistance = 2.6;
+  private remoteTargetPan = new THREE.Vector3(0, 0, -2.6);
+  private remoteCurrentPan = new THREE.Vector3(0, 0, -2.6);
 
   private keysDown = new Set<string>();
   private lastTime = performance.now();
@@ -106,6 +120,7 @@ export class SharpViewerEngine {
       }
       if (["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE"].includes(e.code)) {
         this.keysDown.add(e.code);
+        this.remoteActive = false;
         if (this.swayEnabled) {
           this.swayEnabled = false;
           this.onSwayChange(false);
@@ -126,6 +141,7 @@ export class SharpViewerEngine {
     window.addEventListener("blur", this.onBlurBound);
 
     this.controls.addEventListener("start", () => {
+      this.remoteActive = false;
       if (this.swayEnabled) {
         this.swayEnabled = false;
         this.onSwayChange(false);
@@ -154,8 +170,100 @@ export class SharpViewerEngine {
   setSway(enabled: boolean): void {
     this.swayEnabled = enabled;
     if (this.swayEnabled) {
+      this.remoteActive = false;
       this.baseSwayPos.copy(this.camera.position);
       this.swayPhase = 0;
+    }
+  }
+
+  setClampMode(mode: RemoteClampMode): void {
+    this.remoteClampMode = mode;
+    if (mode === "window") {
+      const maxYaw = THREE.MathUtils.degToRad(32);
+      const maxPitch = THREE.MathUtils.degToRad(22);
+      this.remoteTargetYaw = THREE.MathUtils.clamp(this.remoteTargetYaw, -maxYaw, maxYaw);
+      this.remoteTargetPitch = THREE.MathUtils.clamp(this.remoteTargetPitch, -maxPitch, maxPitch);
+    }
+  }
+
+  private ensureRemoteState(): void {
+    if (this.remoteActive) return;
+    const offset = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
+    const dist = Math.max(this.controls.minDistance, offset.length());
+    const pitch = Math.asin(THREE.MathUtils.clamp(offset.y / dist, -0.98, 0.98));
+    const yaw = Math.atan2(offset.x, offset.z);
+
+    this.remoteCurrentYaw = yaw;
+    this.remoteCurrentPitch = pitch;
+    this.remoteCurrentDistance = dist;
+    this.remoteTargetYaw = yaw;
+    this.remoteTargetPitch = pitch;
+    this.remoteTargetDistance = dist;
+    this.remoteCurrentPan.copy(this.controls.target);
+    this.remoteTargetPan.copy(this.controls.target);
+    this.remoteActive = true;
+    if (this.swayEnabled) {
+      this.swayEnabled = false;
+      this.onSwayChange(false);
+    }
+  }
+
+  applyRemoteCamera(payload: RemoteCameraPayload): void {
+    const clampMode = payload.clamp_mode ?? this.remoteClampMode;
+    this.remoteClampMode = clampMode;
+
+    if (payload.mode === "gyro") {
+      this.ensureRemoteState();
+      const maxYawDeg = clampMode === "window" ? 32 : 85;
+      const maxPitchDeg = clampMode === "window" ? 22 : 55;
+      const yawDeg = THREE.MathUtils.clamp(Number(payload.yaw) || 0, -maxYawDeg, maxYawDeg);
+      const pitchDeg = THREE.MathUtils.clamp(Number(payload.pitch) || 0, -maxPitchDeg, maxPitchDeg);
+      this.remoteTargetYaw = THREE.MathUtils.degToRad(yawDeg);
+      this.remoteTargetPitch = THREE.MathUtils.degToRad(pitchDeg);
+      return;
+    }
+
+    if (payload.mode === "orbit") {
+      this.ensureRemoteState();
+      const dx = Number(payload.dx) || 0;
+      const dy = Number(payload.dy) || 0;
+      let nextYaw = this.remoteTargetYaw - dx * 2.4;
+      let nextPitch = this.remoteTargetPitch + dy * 1.9;
+      if (clampMode === "window") {
+        const maxYaw = THREE.MathUtils.degToRad(32);
+        const maxPitch = THREE.MathUtils.degToRad(22);
+        nextYaw = THREE.MathUtils.clamp(nextYaw, -maxYaw, maxYaw);
+        nextPitch = THREE.MathUtils.clamp(nextPitch, -maxPitch, maxPitch);
+      } else {
+        nextPitch = THREE.MathUtils.clamp(nextPitch, -1.35, 1.35);
+      }
+      this.remoteTargetYaw = nextYaw;
+      this.remoteTargetPitch = nextPitch;
+      return;
+    }
+
+    if (payload.mode === "pan") {
+      this.ensureRemoteState();
+      const dx = Number(payload.dx) || 0;
+      const dy = Number(payload.dy) || 0;
+      const scale = Math.max(0.5, this.remoteTargetDistance * 0.9);
+      const forward = new THREE.Vector3();
+      this.camera.getWorldDirection(forward);
+      const right = new THREE.Vector3().crossVectors(forward, this.camera.up).normalize();
+      const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+      this.remoteTargetPan.addScaledVector(right, -dx * scale);
+      this.remoteTargetPan.addScaledVector(up, dy * scale);
+      return;
+    }
+
+    if (payload.mode === "zoom") {
+      this.ensureRemoteState();
+      const factor = THREE.MathUtils.clamp(Number(payload.factor) || 1, 0.5, 2.0);
+      this.remoteTargetDistance = THREE.MathUtils.clamp(
+        this.remoteTargetDistance * factor,
+        this.controls.minDistance,
+        this.controls.maxDistance,
+      );
     }
   }
 
@@ -171,11 +279,22 @@ export class SharpViewerEngine {
   }
 
   resetCamera(): void {
+    this.remoteActive = false;
     this.camera.fov = this.defaultFov;
     this.camera.position.copy(this.defaultCameraPos);
     this.camera.updateProjectionMatrix();
     this.controls.target.copy(this.defaultTarget);
     this.controls.update();
+
+    this.remoteCurrentYaw = 0;
+    this.remoteCurrentPitch = 0;
+    this.remoteTargetYaw = 0;
+    this.remoteTargetPitch = 0;
+    this.remoteCurrentDistance = this.focusDistance;
+    this.remoteTargetDistance = this.focusDistance;
+    this.remoteCurrentPan.copy(this.defaultTarget);
+    this.remoteTargetPan.copy(this.defaultTarget);
+
     if (this.swayEnabled) {
       this.baseSwayPos.copy(this.camera.position);
       this.swayPhase = 0;
@@ -389,6 +508,25 @@ export class SharpViewerEngine {
       this.camera.position.y = this.baseSwayPos.y + Math.sin(this.swayPhase * 2) * ampY;
       this.camera.position.z =
         this.baseSwayPos.z + (1 - Math.cos(this.swayPhase)) * ampX * 0.2;
+    } else if (this.remoteActive) {
+      const alpha = 1 - Math.exp(-12 * dt);
+      this.remoteCurrentYaw += (this.remoteTargetYaw - this.remoteCurrentYaw) * alpha;
+      this.remoteCurrentPitch += (this.remoteTargetPitch - this.remoteCurrentPitch) * alpha;
+      this.remoteCurrentDistance +=
+        (this.remoteTargetDistance - this.remoteCurrentDistance) * alpha;
+      this.remoteCurrentPan.lerp(this.remoteTargetPan, alpha);
+
+      const cosP = Math.cos(this.remoteCurrentPitch);
+      const offsetX = this.remoteCurrentDistance * cosP * Math.sin(this.remoteCurrentYaw);
+      const offsetY = this.remoteCurrentDistance * Math.sin(this.remoteCurrentPitch);
+      const offsetZ = this.remoteCurrentDistance * cosP * Math.cos(this.remoteCurrentYaw);
+
+      this.controls.target.copy(this.remoteCurrentPan);
+      this.camera.position.set(
+        this.remoteCurrentPan.x + offsetX,
+        this.remoteCurrentPan.y + offsetY,
+        this.remoteCurrentPan.z + offsetZ,
+      );
     } else {
       this.updateKeyboardMovement(dt);
     }

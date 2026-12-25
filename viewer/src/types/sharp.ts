@@ -113,3 +113,58 @@ export interface PreviewInfo {
   sub: string;
   showRerun: boolean;
 }
+
+export type RemoteClampMode = "window" | "free";
+
+export type RemoteActionKind =
+  | "reset"
+  | "toggle_sway"
+  | "cycle_format"
+  | "prev_scene"
+  | "next_scene"
+  | "set_clamp";
+
+export interface RemoteInfo {
+  session_id: string;
+  lan_ip: string;
+  http_port: number;
+  https_port: number;
+  https_enabled: boolean;
+  http_url: string;
+  https_url: string | null;
+  connected_phones: number;
+}
+
+export interface RemoteCameraPayload {
+  type: "camera";
+  mode: "gyro" | "orbit" | "pan" | "zoom";
+  yaw?: number;
+  pitch?: number;
+  roll?: number;
+  dx?: number;
+  dy?: number;
+  factor?: number;
+  clamp_mode?: RemoteClampMode;
+  client_id?: string;
+}
+
+export interface RemoteActionPayload {
+  type: "action";
+  action: RemoteActionKind;
+  clamp_mode?: RemoteClampMode;
+  client_id?: string;
+}
+
+export interface RemotePresencePayload {
+  type: "presence";
+  connected_phones: number;
+}
+
+export type RemoteStreamEvent =
+  | RemotePresencePayload
+  | RemoteCameraPayload
+  | RemoteActionPayload;
+
+export type RemoteInputPayload =
+  | Omit<RemoteCameraPayload, "client_id">
+  | Omit<RemoteActionPayload, "client_id">;
