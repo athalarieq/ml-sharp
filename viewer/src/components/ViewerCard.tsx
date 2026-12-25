@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { SharpViewerEngine } from "../engine/SharpViewerEngine";
 import type {
   BackdropMode,
   FormatKind,
+  RemoteCameraPayload,
+  RemoteClampMode,
   SceneMeta,
   ViewerLoadProgress,
 } from "../types/sharp";
@@ -13,6 +15,13 @@ import {
   getFormatDownload,
   getFormatSize,
 } from "../utils/format";
+
+export interface ViewerRemoteHandle {
+  applyRemoteCamera: (payload: RemoteCameraPayload) => void;
+  setClampMode: (mode: RemoteClampMode) => void;
+  resetCamera: () => void;
+  toggleSway: () => void;
+}
 
 export interface CompressionBannerState {
   visible: boolean;
@@ -40,7 +49,7 @@ interface ViewerCardProps {
   hasAnyScene: boolean;
 }
 
-export function ViewerCard({
+export const ViewerCard = forwardRef<ViewerRemoteHandle, ViewerCardProps>(function ViewerCard({
   scene,
   activeFormat,
   preserveCameraToken,
@@ -55,7 +64,7 @@ export function ViewerCard({
   onCompress,
   onViewerError,
   hasAnyScene,
-}: ViewerCardProps) {
+}, ref) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<SharpViewerEngine | null>(null);
 
@@ -63,6 +72,23 @@ export function ViewerCard({
   const [sway, setSway] = useState(false);
   const [loader, setLoader] = useState<ViewerLoadProgress | null>(null);
   const [viewerError, setViewerError] = useState<string | null>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      applyRemoteCamera: (payload) => engineRef.current?.applyRemoteCamera(payload),
+      setClampMode: (mode) => engineRef.current?.setClampMode(mode),
+      resetCamera: () => engineRef.current?.resetCamera(),
+      toggleSway: () => {
+        setSway((prev) => {
+          const next = !prev;
+          engineRef.current?.setSway(next);
+          return next;
+        });
+      },
+    }),
+    [],
+  );
 
   // Keep latest callbacks in refs so the WebGL engine mounts once
   const onViewerErrorRef = useRef(onViewerError);
@@ -497,4 +523,4 @@ export function ViewerCard({
       </footer>
     </section>
   );
-}
+});

@@ -1,22 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   compressFormat,
+  fetchRemoteInfo,
   fetchSamples,
   fetchScenes,
   fetchStatus,
   predictFile,
   predictSample,
   subscribeJobEvents,
+  subscribeRemoteEvents,
   uploadSplatFile,
 } from "./api/client";
 import { DropzoneCard } from "./components/DropzoneCard";
 import { GalleryCard } from "./components/GalleryCard";
 import { PipelineCard } from "./components/PipelineCard";
+import { RemoteModal } from "./components/RemoteModal";
 import { Toast } from "./components/Toast";
 import { TopNavBar } from "./components/TopNavBar";
 import {
   ViewerCard,
   type CompressionBannerState,
+  type ViewerRemoteHandle,
 } from "./components/ViewerCard";
 import type {
   BackdropMode,
@@ -25,6 +29,8 @@ import type {
   GalleryTab,
   JobState,
   PreviewInfo,
+  RemoteClampMode,
+  RemoteInfo,
   SampleImage,
   SceneMeta,
 } from "./types/sharp";
@@ -71,6 +77,14 @@ export function App() {
 
   const [toast, setToast] = useState<{ message: string; isError: boolean } | null>(null);
 
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [remoteInfo, setRemoteInfo] = useState<RemoteInfo | null>(null);
+  const [connectedPhones, setConnectedPhones] = useState(0);
+  const [remoteClampMode, setRemoteClampMode] = useState<RemoteClampMode>("window");
+
+  const viewerRef = useRef<ViewerRemoteHandle | null>(null);
+  const scenesRef = useRef<SceneMeta[]>([]);
+  const activeFormatRef = useRef<FormatKind>("ply");
   const lastFileRef = useRef<File | null>(null);
   const lastSampleRef = useRef<string | null>(null);
   const unsubPredictRef = useRef<(() => void) | null>(null);
@@ -81,6 +95,8 @@ export function App() {
   const isProcessingRef = useRef(false);
 
   activeSceneNameRef.current = activeSceneName;
+  activeFormatRef.current = activeFormat;
+  scenesRef.current = scenes;
   isProcessingRef.current = isProcessing;
 
   const showToast = useCallback((message: string, isError = false) => {
@@ -157,6 +173,67 @@ export function App() {
       if (bannerHideTimerRef.current !== null) window.clearTimeout(bannerHideTimerRef.current);
     };
   }, [loadStatus, refreshLists]);
+
+  // Connect to Phone Remote SSE relay
+  useEffect(() => {
+    let unsub: (() => void) | null = null;
+    let cancelled = false;
+
+    void fetchRemoteInfo()
+      .then((info) => {
+        if (cancelled) return;
+        setRemoteInfo(info);
+        setConnectedPhones(info.connected_phones || 0);
+        unsub = subscribeRemoteEvents(info.session_id, (evt) => {
+          if (evt.type === "presence") {
+            setConnectedPhones(evt.connected_phones);
+            return;
+          }
+          if (evt.type === "camera") {
+            viewerRef.current?.applyRemoteCamera(evt);
+            return;
+          }
+          if (evt.type === "action") {
+            if (evt.action === "reset") {
+              viewerRef.current?.resetCamera();
+            } else if (evt.action === "toggle_sway") {
+              viewerRef.current?.toggleSway();
+            } else if (evt.action === "set_clamp" && evt.clamp_mode) {
+              setRemoteClampMode(evt.clamp_mode);
+              viewerRef.current?.setClampMode(evt.clamp_mode);
+            } else if (evt.action === "cycle_format") {
+              const list = scenesRef.current;
+              const current = list.find((s) => s.name === activeSceneNameRef.current);
+              if (!current) return;
+              const avail: FormatKind[] = [];
+              if (current.has_ply) avail.push("ply");
+              if (current.has_sog) avail.push("sog");
+              if (current.has_spz) avail.push("spz");
+              if (avail.length >= 2) {
+                const idx = avail.indexOf(activeFormatRef.current);
+                const nextFmt = avail[(idx + 1) % avail.length];
+                selectScene(current, { format: nextFmt, preserveCamera: true });
+              }
+            } else if (evt.action === "prev_scene" || evt.action === "next_scene") {
+              const list = scenesRef.current;
+              if (list.length < 2) return;
+              const idx = list.findIndex((s) => s.name === activeSceneNameRef.current);
+              const step = evt.action === "next_scene" ? 1 : -1;
+              const nextIdx = (idx + step + list.length) % list.length;
+              selectScene(list[nextIdx]);
+            }
+          }
+        });
+      })
+      .catch(() => {
+        // Ignore if remote endpoint isn't available yet
+      });
+
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, [selectScene]);
 
   // Live elapsed timer for inference pipeline
   useEffect(() => {
@@ -477,6 +554,16 @@ export function App() {
         isProcessing={isProcessing}
         isCompressing={isCompressing}
         compressingFormat={compressingFormat}
+        connectedPhones={connectedPhones}
+        onOpenRemote={() => {
+          void fetchRemoteInfo()
+            .then((info) => {
+              setRemoteInfo(info);
+              setConnectedPhones(info.connected_phones || 0);
+            })
+            .catch(() => {});
+          setRemoteModalOpen(true);
+        }}
         onRefresh={() => {
           void Promise.all([loadStatus(), refreshLists(false)]);
           showToast("Daftar diperbarui");
@@ -511,6 +598,7 @@ export function App() {
         </aside>
 
         <ViewerCard
+          ref={viewerRef}
           scene={activeScene}
           activeFormat={activeFormat}
           preserveCameraToken={cameraToken}
@@ -533,6 +621,24 @@ export function App() {
           hasAnyScene={scenes.length > 0}
         />
       </main>
+
+      <RemoteModal
+        open={remoteModalOpen}
+        info={remoteInfo}
+        connectedPhones={connectedPhones}
+        clampMode={remoteClampMode}
+        onClampModeChange={(mode) => {
+          setRemoteClampMode(mode);
+          viewerRef.current?.setClampMode(mode);
+        }}
+        onClose={() => setRemoteModalOpen(false)}
+        onCopy={(text) => {
+          void navigator.clipboard
+            ?.writeText(text)
+            .then(() => showToast("Link Phone Remote disalin"))
+            .catch(() => showToast("Gagal menyalin link", true));
+        }}
+      />
 
       <Toast message={toast?.message ?? null} isError={toast?.isError} />
     </div>

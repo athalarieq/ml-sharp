@@ -6,6 +6,8 @@ interface TopNavBarProps {
   isProcessing: boolean;
   isCompressing: boolean;
   compressingFormat: "sog" | "spz" | null;
+  connectedPhones: number;
+  onOpenRemote: () => void;
   onRefresh: () => void;
 }
 
@@ -15,6 +17,8 @@ export function TopNavBar({
   isProcessing,
   isCompressing,
   compressingFormat,
+  connectedPhones,
+  onOpenRemote,
   onRefresh,
 }: TopNavBarProps) {
   let dotClass = "status-dot";
@@ -104,6 +108,15 @@ export function TopNavBar({
           <span className={dotClass} />
           <span>{label}</span>
         </div>
+        <button
+          className="btn-utility"
+          type="button"
+          onClick={onOpenRemote}
+          title="Kontrol kamera 3DGS dari HP via QR Code"
+        >
+          <span className={`status-dot ${connectedPhones > 0 ? "ready" : ""}`} />
+          <span>{connectedPhones > 0 ? `HP (${connectedPhones})` : "Phone Remote"}</span>
+        </button>
         <button
           className="btn-utility"
           type="button"
