@@ -162,5 +162,14 @@ cython_debug/
 #.idea/
 
 .DS_STORE
+.DS_Store
 *.pt
 .aider*
+
+# SHARP Studio viewer build artifacts & local assets
+node_modules/
+viewer/dist/
+viewer/uploads/
+output/
+Bahan/
+data/Image Data/
